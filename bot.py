@@ -262,6 +262,8 @@ import voice_rooms
 voice_rooms.setup_voice_rooms(bot)
 import card_backgrounds
 from broadcast import handle_broadcast_message
+import verify
+verify.setup_verify(bot)
 # ============================================================
 # فلتر المنشن الصريح (يمنع إن مجرد "الرد" على رسالة حد يعتبر منشن له)
 # ============================================================
