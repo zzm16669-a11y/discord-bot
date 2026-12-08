@@ -34,6 +34,7 @@ import math
 import os
 import re
 import random
+import shutil
 import threading
 import time
 from io import BytesIO
@@ -129,17 +130,28 @@ def find_log_channel(guild: discord.Guild, key: str) -> discord.TextChannel | No
     return None
 
 
-async def send_log(guild: discord.Guild | None, key: str, embed: discord.Embed) -> None:
-    """يرسل embed لروم اللوق المناسب لو موجود، ويتجاهل بصمت لو ما فيه روم أو ما فيه صلاحية."""
+async def send_log(guild: discord.Guild | None, key: str, embed: discord.Embed, files: list | None = None) -> None:
+    """يرسل embed لروم اللوق المناسب لو موجود (ومعاه ملفات لو فيه)، ويتجاهل بصمت لو ما فيه روم أو ما فيه صلاحية."""
     if guild is None:
         return
     channel = find_log_channel(guild, key)
     if channel is None:
         return
     try:
-        await channel.send(embed=embed)
-    except (discord.Forbidden, discord.HTTPException):
+        if files:
+            await channel.send(embed=embed, files=files)
+        else:
+            await channel.send(embed=embed)
+    except discord.Forbidden:
         pass
+    except discord.HTTPException:
+        # فشل رفع الملفات (مثلًا حجمها كبير) ← نرسل اللوق بدونها بدل ما يضيع
+        if files:
+            try:
+                embed.remove_image()
+                await channel.send(embed=embed)
+            except (discord.Forbidden, discord.HTTPException):
+                pass
 
 
 async def log_mod_action(guild: discord.Guild, title: str, moderator: discord.Member,
@@ -237,7 +249,7 @@ intents.message_content = True
 intents.members = True
 intents.voice_states = True
 
-bot = commands.Bot(command_prefix=".", intents=intents)
+bot = commands.Bot(command_prefix=".", intents=intents, max_messages=10000)  # كاش أكبر عشان لوق الحذف يلقى الرسائل
 
 async def setup_hook():
     await bot.load_extension("welcome")
@@ -413,7 +425,7 @@ REASON_TIMEOUT = 60
 
 
 def is_staff_member(member) -> bool:
-    """أي إداري (Trial Moderator وفوق) أو مالك السيرفر أو صاحب صلاحية Administrator."""
+    """أي إداري (Moderator وفوق) أو مالك السيرفر أو صاحب صلاحية Administrator."""
     if not isinstance(member, discord.Member):
         return False
     if member.id == member.guild.owner_id or member.guild_permissions.administrator:
@@ -422,7 +434,7 @@ def is_staff_member(member) -> bool:
 
 
 def is_warn_staff(member) -> bool:
-    """أمر التحذير: أي شخص معه أي رول إداري (Support / staff / Verification Head وكل الرتب الأعلى)
+    """أمر التحذير: أي شخص معه أي رول إداري (Moderator وكل الرتب الأعلى)
     أو مالك السيرفر أو صاحب صلاحية Administrator."""
     if not isinstance(member, discord.Member):
         return False
@@ -432,8 +444,7 @@ def is_warn_staff(member) -> bool:
 
 
 def can_warn_target(author: discord.Member, target) -> bool:
-    """تسلسل الرتب للتحذير: الرتب اللي بالتسلسل (Trial Mod وفوق) تحذّر اللي أقل منها،
-    والرتب الإدارية الثانية (Support / staff / Verification Head) تحذّر الأعضاء العاديين بس."""
+    """تسلسل الرتب للتحذير: الرتب اللي بالتسلسل (Moderator وفوق) تحذّر اللي أقل منها."""
     if not isinstance(target, discord.Member) or author.id == target.id:
         return False
     author_rank = get_rank(author)
@@ -695,6 +706,23 @@ async def leaderboard_cmd(ctx: commands.Context):
     await ctx.send("\n".join(lines), allowed_mentions=discord.AllowedMentions.none())
 
 
+# ---------- أمر "توب" يشتغل بس بروم محدد ----------
+TOP_CHANNEL_ID = 1541668492871335987
+TOP_COMMAND_NAMES = {"توب", "ليدربورد"}
+
+
+class TopChannelRequired(commands.CheckFailure):
+    """أمر توب انكتب بغير الروم المسموح."""
+
+
+@bot.check
+async def top_channel_only(ctx: commands.Context) -> bool:
+    cmd = ctx.command
+    if cmd is not None and ({cmd.name, *cmd.aliases} & TOP_COMMAND_NAMES) and ctx.channel.id != TOP_CHANNEL_ID:
+        raise TopChannelRequired()
+    return True
+
+
 # يتسجل بس لو ما فيه أمر "توب" ثاني (من games.py أو غيره) — هذا يمنع خطأ "الأمر مسجل مرتين"
 if bot.get_command("توب") is None and bot.get_command("ليدربورد") is None:
     bot.add_command(leaderboard_cmd)
@@ -751,25 +779,217 @@ silent_deleted_ids: set[int] = set()
 say_files_cache: dict[int, list] = {}
 
 
+# ------------------------------------------------------------
+# كاش مرفقات الرسائل (صور / فيديو / ملفات) — عشان لوق الحذف يقدر يعيد رفعها
+# (روابط ديسكورد للمرفقات تخرب بعد الحذف، فنحمّلها أول ما ينرسل الميسج)
+# ------------------------------------------------------------
+ATTACH_CACHE_DIR = "attach_cache"
+ATTACH_CACHE_MAX_AGE = 24 * 3600   # نمسح الملفات المحفوظة بعد 24 ساعة
+os.makedirs(ATTACH_CACHE_DIR, exist_ok=True)
+_SAFE_EXT = re.compile(r"^\.[A-Za-z0-9]{1,8}$")
+_IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp"}
+_bg_tasks: set = set()
+_delete_audit_counts: dict[int, int] = {}
+
+
+def spawn_bg(coro) -> None:
+    """يشغّل مهمة بالخلفية ويمسك مرجعها عشان ما تنحذف قبل ما تخلص."""
+    task = asyncio.create_task(coro)
+    _bg_tasks.add(task)
+    task.add_done_callback(_bg_tasks.discard)
+
+
+def _attach_ext(filename: str) -> str:
+    ext = os.path.splitext(filename or "")[1]
+    return ext.lower() if _SAFE_EXT.match(ext) else ""
+
+
+def _fmt_size(n: int) -> str:
+    if n >= 1024 * 1024:
+        return f"{n / (1024 * 1024):.1f}MB"
+    return f"{max(1, n // 1024)}KB"
+
+
+async def cache_message_attachments(message: discord.Message) -> None:
+    """يحمّل مرفقات الرسالة (اللي حجمها يسمح نعيد رفعها) لمجلد مؤقت."""
+    if message.guild is None or not message.attachments:
+        return
+    limit = message.guild.filesize_limit
+    folder = os.path.join(ATTACH_CACHE_DIR, str(message.id))
+    for i, att in enumerate(message.attachments):
+        if att.size > limit:
+            continue
+        try:
+            os.makedirs(folder, exist_ok=True)
+            await att.save(os.path.join(folder, f"{i}{_attach_ext(att.filename)}"))
+        except (discord.HTTPException, discord.NotFound, OSError):
+            continue
+
+
+def load_cached_attachment_files(message_id: int, attachments: list, limit: int):
+    """يرجع (ملفات للرفع, أسطر وصف المرفقات, اسم أول صورة) للوق الحذف."""
+    folder = os.path.join(ATTACH_CACHE_DIR, str(message_id))
+    on_disk: dict[str, str] = {}
+    if os.path.isdir(folder):
+        for fname in os.listdir(folder):
+            key = os.path.splitext(fname)[0]
+            if key.isdigit():
+                on_disk[key] = fname
+
+    if attachments:
+        entries = [(i, a.filename, (a.content_type or ""), a.size, a.url) for i, a in enumerate(attachments)]
+    else:  # الرسالة مو بالكاش لكن مرفقاتها محفوظة عندنا
+        entries = []
+        for key in sorted(on_disk, key=int):
+            try:
+                size = os.path.getsize(os.path.join(folder, on_disk[key]))
+            except OSError:
+                size = 0
+            entries.append((int(key), f"مرفق {int(key) + 1}", "", size, None))
+
+    files, lines, first_image, used = [], [], None, 0
+    for i, name, ctype, size, url in entries:
+        fname = on_disk.get(str(i))
+        path = os.path.join(folder, fname) if fname else None
+        if path and os.path.exists(path) and used + size <= limit:
+            ext = os.path.splitext(fname)[1]
+            safe = f"attachment_{i + 1}{ext}"
+            files.append(discord.File(path, filename=safe))
+            used += size
+            is_image = ctype.startswith("image/") or ext.lower() in _IMAGE_EXTS
+            if is_image and first_image is None:
+                first_image = safe
+            lines.append(f"📎 `{name}` ({_fmt_size(size)}) ← مرفقة بالأسفل")
+        elif url:
+            lines.append(f"📎 [{name}]({url}) ({_fmt_size(size)}) ← ما قدرت أحفظها (حجمها كبير)")
+        else:
+            lines.append(f"📎 `{name}` ({_fmt_size(size)}) ← ما قدرت أحفظها")
+    return files, lines, first_image
+
+
+async def find_message_delete_entry(guild: discord.Guild, channel_id: int, author_id: int | None = None,
+                                   max_age: int = 10):
+    """يدور بسجل التدقيق على عملية حذف رسالة بروم معيّن (ديسكورد يسجلها بس لو اللي حذف مو الكاتب نفسه).
+    ديسكورد يدمج الحذف المتتالي بنفس الروم بمدخل واحد، فنعتبر المدخل جديد لو زاد عدّاده."""
+    await asyncio.sleep(1.5)
+    try:
+        entries = [e async for e in guild.audit_logs(action=discord.AuditLogAction.message_delete, limit=15)]
+    except (discord.Forbidden, discord.HTTPException):
+        return None
+    found = None
+    for entry in entries:
+        count = getattr(entry.extra, "count", 1) or 1
+        prev = _delete_audit_counts.get(entry.id)
+        _delete_audit_counts[entry.id] = count
+        if found is not None:
+            continue
+        extra_ch = getattr(entry.extra, "channel", None)
+        if extra_ch is None or extra_ch.id != channel_id:
+            continue
+        if author_id is not None and (entry.target is None or entry.target.id != author_id):
+            continue
+        age = (discord.utils.utcnow() - entry.created_at).total_seconds()
+        if age <= max_age or (prev is not None and count > prev):
+            found = entry
+    if len(_delete_audit_counts) > 200:
+        _delete_audit_counts.clear()
+        _delete_audit_counts.update({e.id: (getattr(e.extra, "count", 1) or 1) for e in entries})
+    return found
+
+
 @bot.event
 async def on_raw_message_delete(payload: discord.RawMessageDeleteEvent):
-    """يسجل حذف الرسائل بروم delete-logs."""
+    """يسجل حذف الرسائل بروم delete-logs (النص + الصور + الفيديوهات + مين حذفها)."""
     skip_log = payload.message_id in silent_deleted_ids
     silent_deleted_ids.discard(payload.message_id)
 
-    cached = payload.cached_message
-    if cached is not None and cached.guild is not None and not skip_log:
+    folder = os.path.join(ATTACH_CACHE_DIR, str(payload.message_id))
+    files: list = []
+    try:
+        if skip_log or payload.guild_id is None:
+            return
+        guild = bot.get_guild(payload.guild_id)
+        if guild is None:
+            return
+
+        cached = payload.cached_message
+        channel = guild.get_channel_or_thread(payload.channel_id)
+        channel_text = channel.mention if channel else f"<#{payload.channel_id}>"
+
+        author_id = cached.author.id if cached is not None else None
+        entry = await find_message_delete_entry(guild, payload.channel_id, author_id)
+
+        # الكاتب
+        if cached is not None:
+            author_text = cached.author.mention
+        elif entry is not None and entry.target is not None:
+            author_id = entry.target.id
+            author_text = getattr(entry.target, "mention", f"<@{entry.target.id}>")
+        else:
+            author_text = "رسالة قديمة (انرسلت قبل تشغيل البوت)"
+
+        # اللي حذفها: سجل التدقيق ما يسجل إلا حذف الإداريين/البوت، فلو ما لقينا مدخل يعني الكاتب حذفها بنفسه
+        if entry is not None and entry.user is not None:
+            deleter = resolve_bot_issuer(guild, entry.user, author_id or entry.user.id)
+            deleter_text = deleter.mention if deleter else "الكاتب نفسه"
+        else:
+            deleter_text = "الكاتب نفسه"
+
         embed = discord.Embed(title="🗑️ تم حذف رسالة", color=discord.Color.red(),
                                timestamp=datetime.now(timezone.utc))
-        embed.add_field(name="الكاتب", value=cached.author.mention, inline=True)
-        embed.add_field(name="الروم", value=cached.channel.mention, inline=True)
-        embed.add_field(name="المحتوى", value=(cached.content[:1000] if cached.content else "(بدون نص)"), inline=False)
-        deleter = await get_audit_executor(cached.guild, discord.AuditLogAction.message_delete,
-                                           cached.author.id, max_age=10)
-        embed.add_field(name="اللي حذفها",
-                        value=deleter.mention if deleter else "الكاتب نفسه (أو غير معروف)", inline=True)
-        embed.set_footer(text=f"معرف العضو: {cached.author.id}")
-        await send_log(cached.guild, "delete", embed)
+        embed.add_field(name="الكاتب", value=author_text, inline=True)
+        embed.add_field(name="الروم", value=channel_text, inline=True)
+        embed.add_field(name="اللي حذفها", value=deleter_text, inline=True)
+
+        attachments = list(cached.attachments) if cached is not None else []
+        files, att_lines, first_image = load_cached_attachment_files(
+            payload.message_id, attachments, guild.filesize_limit)
+        if cached is not None:
+            att_lines += [f"🏷️ ستيكر: {st.name}" for st in cached.stickers]
+
+        if cached is None:
+            content_text = "(المحتوى ما انحفظ — الرسالة أقدم من ذاكرة البوت)"
+        elif cached.content:
+            content_text = cached.content[:1000]
+        elif att_lines:
+            content_text = "(بدون نص — مرفقات فقط)"
+        else:
+            content_text = "(بدون نص)"
+        embed.add_field(name="المحتوى", value=content_text, inline=False)
+
+        if att_lines:
+            embed.add_field(name=f"المرفقات ({len(att_lines)})",
+                            value=_join_limited(att_lines, limit=1000, sep="\n"), inline=False)
+        if first_image:
+            embed.set_image(url=f"attachment://{first_image}")
+
+        footer = f"معرف الرسالة: {payload.message_id}"
+        if author_id:
+            footer = f"معرف العضو: {author_id} • " + footer
+        embed.set_footer(text=footer)
+        await send_log(guild, "delete", embed, files)
+    finally:
+        for f in files:
+            try:
+                f.close()
+            except Exception:
+                pass
+        shutil.rmtree(folder, ignore_errors=True)
+
+
+@tasks.loop(minutes=30)
+async def attach_cache_cleanup_task():
+    """يمسح المرفقات المحفوظة اللي مر عليها أكثر من 24 ساعة."""
+    if not os.path.isdir(ATTACH_CACHE_DIR):
+        return
+    now = time.time()
+    for name in os.listdir(ATTACH_CACHE_DIR):
+        path = os.path.join(ATTACH_CACHE_DIR, name)
+        try:
+            if now - os.path.getmtime(path) > ATTACH_CACHE_MAX_AGE:
+                shutil.rmtree(path, ignore_errors=True)
+        except OSError:
+            pass
 
 
 # ============================================================
@@ -915,39 +1135,28 @@ async def test_cmd(ctx: commands.Context):
 FOUNDER = 1557117850508992552
 OWNER = 1524910780875673652
 CO_OWNER = 1524916030718214325
-VICE_OWNER = 1544178168678580234
 ADMIN = 1524915462943801374
-MANAGEMENT = 1545041689444614264
-VERIFICATION_HEAD = 1554430227688718456
 HEAD_MOD = 1544180741015998486
 MODERATOR = 1524915277266026537
-TRIAL_MOD = 1548014045825863750
-SUPPORT = 1544184383626281030
-STAFF = 1545041865869365309
 
 ROLE_LABELS = {
     FOUNDER: "founder",
     OWNER: "Owner",
     CO_OWNER: "Co-Owner",
-    VICE_OWNER: "Vice Owner",
     ADMIN: "Admin",
-    MANAGEMENT: "Management",
-    VERIFICATION_HEAD: "Verification Head",
     HEAD_MOD: "Head Moderator",
     MODERATOR: "Moderator",
-    TRIAL_MOD: "Trial Moderator",
-    SUPPORT: "Support",
-    STAFF: "staff",
 }
 
-TOP_ROLES = [VICE_OWNER, CO_OWNER, OWNER, FOUNDER]
+# التسلسل بعد الحذف: Moderator ➜ Head Moderator ➜ Admin ➜ Co-Owner ➜ Owner ➜ founder
+TOP_ROLES = [CO_OWNER, OWNER, FOUNDER]
 ADMIN_ROLES = [ADMIN] + TOP_ROLES
-MANAGEMENT_ROLES = [MANAGEMENT] + ADMIN_ROLES
+MANAGEMENT_ROLES = ADMIN_ROLES   # رتبة Management انحذفت، فالأوامر اللي كانت لها صارت لـ Admin وفوق
 HEAD_MOD_ROLES = [HEAD_MOD] + MANAGEMENT_ROLES
 MOD_ROLES = [MODERATOR] + HEAD_MOD_ROLES
-TRIAL_ROLES = [TRIAL_MOD] + MOD_ROLES
+TRIAL_ROLES = MOD_ROLES          # رتبة Trial Moderator انحذفت، أقل رتبة إدارية الحين Moderator
 
-# كل الرتب الإدارية (حتى اللي مو بالتسلسل مثل Support / staff / Verification Head) — يستخدمها أمر "تحذير"
+# كل الرتب الإدارية — يستخدمها أمر "تحذير"
 ALL_STAFF_ROLES = list(ROLE_LABELS.keys())
 
 
@@ -2236,10 +2445,11 @@ async def shop_expiry_task():
 PROFILE_BG_PATH = "Dai.png"
 
 # مواقع العناصر على القالب (القالب 1060 × 1484)
-PROFILE_CIRCLE_CENTER = (861, 875)
-PROFILE_CIRCLE_RADIUS = 163
-PROFILE_LEFT_BOX = (32, 1143, 520, 1398)     # البنك
-PROFILE_RIGHT_BOX = (540, 1143, 1028, 1398)  # النقاط
+# المقاسات مقيسة بالبكسل من القالب الأصلي (Dai.png): الحلقة الذهبية مركزها (858, 862) وقطرها الداخلي ~310
+PROFILE_CIRCLE_CENTER = (858, 862)
+PROFILE_CIRCLE_RADIUS = 160
+PROFILE_LEFT_BOX = (28, 1132, 520, 1386)     # البنك
+PROFILE_RIGHT_BOX = (538, 1132, 1029, 1386)  # النقاط
 
 PROFILE_FONT_CANDIDATES = [
     "font.ttf",
@@ -3547,7 +3757,7 @@ async def handle_image_reaction(message: discord.Message) -> None:
 
 
 def is_locket_exempt(member) -> bool:
-    """الإدارة العليا (Vice Owner / Co-Owner / Owner / founder) ومالك السيرفر يكتبون بروم locket عادي."""
+    """الإدارة العليا (Co-Owner / Owner / founder) ومالك السيرفر يكتبون بروم locket عادي."""
     if not isinstance(member, discord.Member):
         return False
     return member.id == member.guild.owner_id or has_role(member, TOP_ROLES)
@@ -3581,6 +3791,10 @@ async def send_divider_cmd(ctx: commands.Context):
 async def on_message(message: discord.Message):
     if message.author.bot:
         return
+
+    # نحمّل مرفقات الرسالة بالخلفية عشان لوق الحذف يقدر يعرضها (صور/فيديو) لو انحذفت
+    if message.guild is not None and message.attachments and not SAY_COMMAND_PATTERN.match(message.content):
+        spawn_bg(cache_message_attachments(message))
 
     if await handle_broadcast_message(message):
         return
@@ -3666,6 +3880,8 @@ async def on_ready():
         await bot.add_cog(AntiSwear(bot))
     if not shop_expiry_task.is_running():
         shop_expiry_task.start()
+    if not attach_cache_cleanup_task.is_running():
+        attach_cache_cleanup_task.start()
     for guild in bot.guilds:
         embed = discord.Embed(title="✅ البوت اشتغل", color=discord.Color.green(),
                                timestamp=datetime.now(timezone.utc))
@@ -3691,7 +3907,9 @@ def _usage_example_for(ctx: commands.Context) -> str:
 
 @bot.event
 async def on_command_error(ctx: commands.Context, error: commands.CommandError):
-    if isinstance(error, bank.BankChannelRequired):
+    if isinstance(error, TopChannelRequired):
+        await ctx.send(f"❌ ممنوع تستخدم أمر التوب هنا، استخدمه في <#{TOP_CHANNEL_ID}>")
+    elif isinstance(error, bank.BankChannelRequired):
         await bank.handle_bank_channel_error(ctx)
     elif isinstance(error, games.GamesRoleRequired):
         await games.handle_games_role_error(ctx)
